@@ -61,6 +61,10 @@ final class AudioStudio: NSObject {
     var isPreparingPlayback = false
     private var previewTask: Task<Void, Never>?
     private var previewGeneration = UUID()
+    private var sleepGrace = RecordingSleepGrace()
+    private var pausedBeforeSleep = false
+    private var sleepTimer: Timer?
+    private var sleepEvents: [[String: String]] = []
     private var recordingStartedAt: Date?
     private var recordingActivity: NSObjectProtocol?
     private var recordingMetadata: RecordingMetadata?
@@ -116,6 +120,8 @@ final class AudioStudio: NSObject {
 
     override init() {
         super.init()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         refreshInputs()
         deviceTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refreshInputs() }
@@ -123,7 +129,7 @@ final class AudioStudio: NSObject {
     }
 
     func refreshInputs() {
-        guard !isFinalizing else { return }
+        guard !isFinalizing, sleepGrace.started == nil else { return }
         inputDevices = AudioInputs.available()
         if !inputDevices.contains(where: { $0.id == selectedInputID }) {
             if isRecording {
@@ -217,11 +223,12 @@ final class AudioStudio: NSObject {
             waveforms = Array(repeating: [], count: device.channelCount)
             channelPeaks = Array(repeating: 0, count: device.channelCount)
             signalStatus = nil
+            sleepEvents = []
             recordingStartedAt = Date()
             recordingMetadata = metadata
             configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRecording, self.engine?.isRunning == false else { return }
+                    guard let self, self.isRecording, !self.isFinalizing, self.sleepGrace.started == nil, self.engine?.isRunning == false else { return }
                     self.writer?.markInterrupted("音频设备配置发生变化。")
                     self.stopRecording()
                     self.errorMessage = "音频设备配置发生变化，正在保存已接收的录音。"
@@ -240,7 +247,7 @@ final class AudioStudio: NSObject {
         elapsed = snapshot.elapsed
         waveforms = snapshot.waveforms
         channelPeaks = snapshot.peaks
-        if isFinalizing { return }
+        if isFinalizing || sleepGrace.started != nil { return }
         if !isPaused, Date().timeIntervalSince(recordingStartedAt ?? Date()) > 2 {
             if snapshot.lastBufferAt == nil || Date().timeIntervalSince(snapshot.lastBufferAt!) > 2 {
                 signalStatus = "未收到音频数据，请检查输入设备连接。"
@@ -256,14 +263,71 @@ final class AudioStudio: NSObject {
         }
     }
 
+    private func recordSleepEvent(_ event: String) {
+        sleepEvents.append(["event": event, "time": ISO8601DateFormatter().string(from: Date())])
+        guard let recordingURL else { return }
+        do { try JSONEncoder().encode(sleepEvents).write(to: recordingURL.appendingPathComponent("sleep-events.json"), options: .atomic) }
+        catch { errorMessage = "休眠事件记录失败：\(error.localizedDescription)" }
+    }
+
+    @objc private func willSleep() {
+        guard isRecording, !isFinalizing, sleepGrace.started == nil else { return }
+        sleepGrace.begin()
+        pausedBeforeSleep = isPaused
+        isPaused = true
+        writer?.setPaused(true)
+        engine?.pause()
+        writer?.checkpointForSleep()
+        recordSleepEvent("paused")
+        signalStatus = "系统休眠，录音已暂停；一分钟内唤醒可继续，超时后保存结束。休眠期间没有音频。"
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.sleepGrace.expired() else { return }
+                self.stopRecording()
+            }
+        }
+    }
+
+    @objc private func didWake() {
+        guard isRecording, !isFinalizing, sleepGrace.started != nil else { return }
+        guard !sleepGrace.expired() else {
+            stopRecording()
+            errorMessage = "系统休眠超过一分钟，录音已结束保存；休眠期间没有音频。"
+            return
+        }
+        do {
+            guard let engine, let device = AudioInputs.available().first(where: { $0.id == selectedInputID }) else {
+                throw WorkspaceData.failure("原录音设备不可用。")
+            }
+            let format = try AudioInputs.captureFormat(input: engine.inputNode, device: device)
+            guard Double(format.sampleRate) == recordingMetadata?.sampleRate,
+                  Int(format.channelCount) == recordingMetadata?.channelNames.count else {
+                throw WorkspaceData.failure("录音设备格式已改变。")
+            }
+            try engine.start()
+            writer?.setPaused(pausedBeforeSleep)
+            isPaused = pausedBeforeSleep
+            recordSleepEvent("resumed")
+            sleepGrace.clear()
+            sleepTimer?.invalidate(); sleepTimer = nil
+            signalStatus = "录音已恢复，休眠期间的音频未录制。"
+        } catch {
+            stopRecording()
+            errorMessage = "唤醒后无法继续录音，已保存现有音频：\(error.localizedDescription)"
+        }
+    }
+
     func togglePause() {
-        guard let writer, isRecording, !isFinalizing else { return }
+        guard let writer, isRecording, !isFinalizing, sleepGrace.started == nil else { return }
         isPaused.toggle()
         writer.setPaused(isPaused)
     }
 
     func stopRecording() {
         guard isRecording, !isFinalizing else { return }
+        if sleepGrace.started != nil { recordSleepEvent("ended") }
+        sleepGrace.clear()
+        sleepTimer?.invalidate(); sleepTimer = nil
         isFinalizing = true
         saveFailed = false
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }

@@ -25,3 +25,4 @@ run SplitRecordingChecks "${capture[@]}" "$src/PlaybackRender.swift" "$src/Expor
 swiftc -O "$src/WorkspaceData.swift" Tests/WorkspaceChecks.swift -o "$bin/WorkspaceChecks"
 "$bin/WorkspaceChecks" "$src/WorkspaceSeed"
 run HostMatchingChecks "$src/WorkspaceData.swift" "$src/HostBinding.swift" "$src/MatchingAudio.swift"
+run RecordingSleepGraceChecks "$src/RecordingSleepGrace.swift"

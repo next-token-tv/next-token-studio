@@ -39,7 +39,7 @@ Recording and host data stay in the workspace. Preferences store device choices 
 
 Recording uses a preallocated approximately ten-second PCM pool and a separate disk queue. UI snapshots and finalization do not wait for disk work on the main thread. The UI shows written/synchronized duration, backlog and estimated remaining disk time. Every five seconds of audio, track headers and a shared checkpoint are synchronized. This is not a maximum five-second data-loss guarantee. Low disk space, overflow, write failure and device interruption are reported; normal exit waits for saving. Idle system sleep is inhibited during recording.
 
-Recovery preserves originals and creates aligned `.recovered.recording` copies. A bad session does not block others; corrupt journals can fall back to validated fixed-layout WAV headers. Recovery checks available space. An exclusive recovery lock prevents concurrent cleanup, and marked temporary copies from interrupted recovery are removed before retry. Unknown or legacy unmarked directories are retained for manual inspection; markers are housekeeping identifiers, not a security boundary for hostile workspaces. Do not edit the workspace while recovery runs.
+Recovery reuses a closed interrupted recording in place when every fixed-layout WAV header, file length and checkpoint matches exactly; only the state changes, with its previous value saved in `recovery-before-restore.json`. Other recoverable cases preserve originals and create aligned `.recovered.recording` copies, requiring space for those copies. A bad session does not block others; corrupt journals can fall back to validated fixed-layout WAV headers. Recovery checks available space. An exclusive recovery lock prevents concurrent cleanup, and marked temporary copies from interrupted recovery are removed before retry. Unknown or legacy unmarked directories are retained for manual inspection; markers are housekeeping identifiers, not a security boundary for hostile workspaces. Do not edit the workspace while recovery runs.
 
 ## Build and test
 
@@ -68,3 +68,8 @@ Shortcuts: ⌘R record, ⇧⌘P pause/resume, ⌘. stop/save, Space playback, �
 Code, tests, scripts and documentation are **AGPL-3.0-only**, except material explicitly excluded in [NOTICE](NOTICE.md). The four host portraits and Next Token branding belong to **Next Token 词元之外** and are not licensed under AGPL. The official English [LICENSE](LICENSE) is authoritative; Chinese documentation is explanatory, not a replacement license.
 
 Read [CONTRIBUTING](CONTRIBUTING.md), [SECURITY](SECURITY.md), and [RELEASING](RELEASING.md). Public source availability does not imply that an officially signed/notarized binary has been released.
+
+
+## Sleep during recording
+
+On a macOS system-sleep notification, recording pauses and requests a synchronized checkpoint. Waking within 60 seconds resumes the same recording if the input device and format remain available, retaining any manual pause. After 60 seconds, the recording ends and saves when the app can execute; if macOS suspends the app, finalization occurs after wake, not at a guaranteed instant during sleep. Sleep pauses are recorded in `sleep-events.json`; no silence is inserted and the missing interval cannot be recovered. Wake failures save the received audio instead of switching microphones. This handles system sleep, not lid position in an awake closed-display setup. Actual lid-close/wake behavior requires hardware verification; sleep prevention for idle use does not guarantee closed-lid recording.

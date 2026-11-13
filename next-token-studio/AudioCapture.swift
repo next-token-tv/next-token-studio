@@ -323,6 +323,13 @@ nonisolated final class CaptureWriter: @unchecked Sendable {
         if !complete { try checkDiskSpace(folder) }
     }
 
+    func checkpointForSleep() {
+        writeQueue.async {
+            do { try self.checkpoint(complete: false) } catch { self.failure = error.localizedDescription }
+            self.publishSnapshot()
+        }
+    }
+
     func setPaused(_ value: Bool) { writeQueue.async { self.paused = value } }
 
     // Explicit barrier for offline callers and tests; the UI never drains the disk queue.

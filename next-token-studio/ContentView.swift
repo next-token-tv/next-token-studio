@@ -184,7 +184,10 @@ struct ContentView: View {
         }
         .task { await studio.restoreWorkspace() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { studio.workspace.reloadHosts() }
+            if phase == .active {
+                studio.workspace.reloadHosts()
+                if !studio.isBusy, !studio.isExporting { studio.reload() }
+            }
         }
         .onChange(of: studio.selectedID) { _, selection in
             if let recording = studio.recordings.first(where: { $0.id == selection }) {
