@@ -80,6 +80,30 @@ nonisolated enum RecordingRecovery {
         return report
     }
 
+    // Only closed, interrupted sessions qualify. Never alter WAV data or headers.
+    static func restoreIntact(_ folder: URL) throws -> Bool {
+        guard var checkpoint = state(in: folder), checkpoint.status == "interrupted",
+              checkpoint.safeFrames > 0, checkpoint.safeFrames <= (Int64(UInt32.max) - 48) / 4,
+              checkpoint.sampleRate.isFinite, (8000...384000).contains(checkpoint.sampleRate) else { return false }
+        let files = try RecordingAudioReader.sourceFiles(folder)
+        for file in files {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            guard (attributes[.size] as? NSNumber)?.int64Value == 56 + checkpoint.safeFrames * 4 else { return false }
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            guard try handle.read(upToCount: 56) == DurableWAV.header(rate: checkpoint.sampleRate, frames: checkpoint.safeFrames) else { return false }
+        }
+        let reader = try RecordingAudioReader(forReading: folder)
+        guard reader.length == checkpoint.safeFrames, reader.processingFormat.sampleRate == checkpoint.sampleRate else { return false }
+        let backup = folder.appendingPathComponent("recovery-before-restore.json")
+        if !FileManager.default.fileExists(atPath: backup.path) {
+            try JSONEncoder().encode(checkpoint).write(to: backup, options: .atomic)
+        }
+        checkpoint.status = "complete"
+        try save(checkpoint, in: folder)
+        return true
+    }
+
     private struct StagingOwner: Codable {
         let version: Int
         let directory: String
@@ -106,6 +130,7 @@ nonisolated enum RecordingRecovery {
     }
 
     private static func recoverFolder(_ folder: URL, root: URL, afterCopy: (() -> Void)?) throws -> Bool {
+        if try restoreIntact(folder) { return true }
         let manager = FileManager.default
         let files = try RecordingAudioReader.sourceFiles(folder)
         var checkpoint = state(in: folder)
